@@ -1,21 +1,11 @@
-"""B9 section 7: the B6 lower network (W3 / W4 / W5 residual z tokens around M's mu, sigma) retrained from scratch with the
-state as extra input. Structure and training settings are those of b6_train (same AR6, same steps budget / checkpointing /
-auto selection); the only change is 4 numbers in unused query slots 5..8 of the W tokens:
-  share of low 3 h segments under child a, under child b, under the previous and the next parent (same level as the parent).
-Training uses the real states c = 1{3 h mean < CALM}. Generation passes the sampled states (ts.c3).
-python -m b1.b9_low   -> b1/out/b9low/b6_low_{G}_best.pt, b6_sel.json, b6_hist.pkl, b6_low_log.json
-"""
-import os
+"""State input of the wind nets W3 / W4 / W5: 4 numbers in the query slots 5..8, the share of low 3-h segments under child a, under child b,
+and under the previous and the next parent. Training uses the real states, generation the sampled ones (ts.c3)."""
 
 import torch
 
-import b1.b6_train as T6
 from b1.b3core import children
 from b1.b6core import WT, build6
 from b1.core import CALM, SPL
-from b1.prep import OUT
-
-ODIR = f'{OUT}/b9low'
 
 
 def set_c3(ts, c3=None):
@@ -51,20 +41,3 @@ def build9(ts, typ, b, i, m, st, drop=None, a6=(0., 1.)):
         q[:, 7] = lowfrac(ts, kp, b, i - 1)
         q[:, 8] = torch.where(i + 1 < npar, lowfrac(ts, kp, b, i + 1), torch.zeros_like(q[:, 8]))
     return x, role, mask, cond
-
-
-def main():
-    os.makedirs(ODIR, exist_ok=True)
-    st0 = T6.state
-
-    def state9(seqs, st, var):
-        return set_c3(st0(seqs, st, var))
-
-    T6.state = state9
-    T6.build6 = build9
-    T6.OUT = ODIR
-    T6.main()
-
-
-if __name__ == '__main__':
-    main()

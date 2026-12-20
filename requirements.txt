@@ -3,6 +3,5 @@
 torch
 numpy
 scipy
-pandas
 pvlib
-scikit-learn
+pandas

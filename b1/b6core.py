@@ -1,5 +1,5 @@
-"""B6 shared pieces: site stats, diurnal base model M (numpy + torch features), z tokens of the lower wind splits,
-lower-net tokens (B3 build3 + M inputs, 20-d AdaLN condition), statistics phi for the boundary weights."""
+"""Shared pieces of the splits below the daily mean: normalisers, diurnal model M as torch features, z tokens, inputs of the split networks
+(b3core.build3 + outputs of M), statistics of the boundary weight."""
 import copy
 import json
 import math
@@ -11,7 +11,7 @@ import torch
 
 import b1.b6_m as BM
 from b1.b2core import Bins2
-from b1.b3core import F_EPS, FEAT3, LOWT, ROLES3, SPLIT3, Net3, build3
+from b1.b3core import F_EPS, build3
 from b1.core import SPL, children
 from b1.prep import OUT
 
@@ -153,41 +153,7 @@ def build6(ts, typ, b, i, m, st, drop=None, a6=(0., 1.)):
     return x, role, mask, cond
 
 
-def AR6():
-    return Net3(FEAT3, ROLES3, len(LOWT), NCOND6)
-
-
 # ---------------------------------------------------------------- boundary statistics phi
-def phi_top_np(V24, m6, s6, sd):
-    """pairs (j-1, j), j = 1 .. n6 - 1 of one year: (n6 - 1, 6) base quantities u_prev, u1, u6, delta, g_prev, g_next."""
-    n6 = len(m6)
-    d = V24[:n6 * 6].reshape(n6, 6)
-    s = np.maximum(s6, .1)
-    j = np.arange(1, n6)
-    up = (d[j - 1, 5] - m6[j - 1]) / s[j - 1]
-    u1 = (d[j, 0] - m6[j]) / s[j]
-    u6 = (d[j, 5] - m6[j]) / s[j]
-    de = (d[j, 0] - d[j - 1, 5]) / sd
-    gp = (m6[j] - m6[j - 1]) / sd
-    gn = np.where(j + 1 < n6, (m6[np.minimum(j + 1, n6 - 1)] - m6[j]) / sd, 0.)
-    return np.stack([up, u1, u6, de, gp, gn], -1)
-
-
-def phi_top(B, thr):
-    """base (..., 6) -> 11 statistics (numpy or torch). thr = (p90, p99) of |delta| (real train)."""
-    lib = torch if torch.is_tensor(B) else np
-    up, u1, u6, de, gp, gn = (B[..., k] for k in range(6))
-    ad = lib.abs(de)
-    f = lambda c: c.to(B.dtype) if torch.is_tensor(c) else c.astype(np.float64)
-    return lib.stack([u1, u6, u1 ** 2, u6 ** 2, up * u1, u1 * gp, u6 * gn, ad, de ** 2, f(ad > thr[0]), f(ad > thr[1])], -1)
-
-
-def phi_low_np(Vp, Vc, sc):
-    """splits i = 1 .. n - 2 of one series (left child and right parent exist): base (n - 2, 3) e_L, e_M, e_R."""
-    n = len(Vp)
-    i = np.arange(1, n - 1)
-    a, b = Vc[2 * i], Vc[2 * i + 1]
-    return np.stack([(a - Vc[2 * i - 1]) / sc, (b - a) / sc, (Vp[i + 1] - b) / sc], -1)
 
 
 def phi_low(B, thr):
@@ -201,11 +167,6 @@ def phi_low(B, thr):
     return np.concatenate([B, A, B ** 2, ind], -1)
 
 
-PHI_TOP_NAMES = ['u1', 'u6', 'u1^2', 'u6^2', 'uprev*u1', 'u1*gprev', 'u6*gnext', '|d|', 'd^2', '1{|d|>p90}', '1{|d|>p99}']
-PHI_LOW_NAMES = ['eL', 'eM', 'eR', '|eL|', '|eM|', '|eR|', 'eL^2', 'eM^2', 'eR^2', '1{|eL|>p99}', '1{|eL|>p99.9}',
-                 '1{|eM|>p99}', '1{|eM|>p99.9}']
-
-
 class WModel:
     """log weight from phi: standardise, linear; cls: log w = logit; tilt: log w = theta.phi - log E_G0[exp]. Clipped."""
 
@@ -213,18 +174,9 @@ class WModel:
         self.kind, self.mu, self.sd, self.coef, self.b0, self.thr, self.on = kind, mu, sd, coef, b0, thr, on
         self.lo, self.hi = lo, hi
 
-    def logw_np(self, phi):
-        if not self.on:
-            return np.zeros(phi.shape[:-1])
-        return np.clip(((phi - self.mu) / self.sd) @ self.coef + self.b0, self.lo, self.hi)
 
     def logw_t(self, phi):
         if not self.on:
             return torch.zeros(phi.shape[:-1], dtype=phi.dtype, device=phi.device)
         T = lambda a: torch.as_tensor(a, dtype=phi.dtype, device=phi.device)
         return (((phi - T(self.mu)) / T(self.sd)) @ T(self.coef) + self.b0).clamp(self.lo, self.hi)
-
-
-def load_w(tag):
-    """tag e.g. 'r1' -> {'cls': {'top': WModel, 3: .., 4: .., 5: ..}, 'tilt': {...}}"""
-    return pickle.load(open(f'{OUT}/b6_w_{tag}.pkl', 'rb'))

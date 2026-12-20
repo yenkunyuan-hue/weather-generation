@@ -1,15 +1,12 @@
-"""B15 training (GPU): TopM (month -> 6 d), TopJ (6 d -> 1 d, log coordinates), K+nb state models.
-
-Bases: K = Kasso 2005-2018 only; A = pretraining on the ALL sites (2005-2018, equal weight, site token, early stop on their
-2019-2020 loss) -> Kasso token = mean of the site tokens -> fine-tune on Kasso (lr grid and steps by the Kasso holdout 2019-2020).
-Budgets / optimiser of B12 (pre: 40000 steps, every 250, patience 2500, lr 3e-4; Kasso: 6000, every 100, patience 1500;
-K lr 3e-4, ft lrs 1e-4 / 3e-5). Token bins and input normalisation: Kasso training years. Calm condition dropout 0.5 (no guidance);
-the selection score is the mean of the CE with and without calm, mean over token types.
-python -m b1.b15_train data NAME...        slim arrays of the sites (CPU)      -> b1/out/b15/data/NAME.pkl
-python -m b1.b15_train bins                Kasso bins of TopM / TopJ (CPU)     -> b1/out/b15/bins.pkl
-python -m b1.b15_train top M|J K|A SEED    -> b1/out/b15/m/{M|J}_{K|A}_s{SEED}.pt / .json
-python -m b1.b15_train nb SEED             p_V / p_V2 with the daily means d-3..d+3 and the d-1..d+1 control
-"""
+"""Training of TopM (month -> 6 d) and TopJ (6 d -> 1 d).
+Pretraining on the 52 other sites (2005-2018, equal weight, one site token each, stopped by their 2019-2020 loss: up to 40000 steps, checked
+every 250, patience 2500, lr 3e-4) -> Kasso token = mean of the site tokens -> fine-tuning on Kasso (lr 1e-4 / 3e-5, up to 6000 steps, checked
+every 100, patience 1500; lr and step by the Kasso 2019-2020 loss, step 0 included). Token bins and input normalisation: Kasso training years.
+The calm hours are dropped from the input in half of the training examples; the selection loss is the mean with and without them.
+python -m b1.b15_train data NAME...        arrays of the sites (CPU), also Kasso -> b1/out/b15/data/NAME.pkl
+python -m b1.b15_train bins                token bins from Kasso (CPU)           -> b1/out/b15/bins.pkl
+python -m b1.b15_train top M|J A|K SEED    A = with, K = without pretraining     -> b1/out/b15/m/{M|J}_{A|K}_s{SEED}.pt / .json
+python -m b1.b15_train nb SEED             state layer (b15_state)"""
 import json
 import os
 import pickle
@@ -22,7 +19,6 @@ import torch.nn.functional as F
 
 from b1.b15core import (BSEG, JT, MI, MTYPES, N6, NBLK, ODIR, SiteTop, add_kasso, block_q, build_J, build_M, fit_bins, g6, load_net,
                         log_shape, mpartial, mtok, mtypes, save_net, sgn, shape_tokens, slim)
-from b1.core import NB
 
 dev = os.environ.get('B1_DEV', 'cuda')
 MDIR, DDIR = f'{ODIR}/m', f'{ODIR}/data'

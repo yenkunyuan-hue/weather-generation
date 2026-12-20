@@ -1,28 +1,15 @@
-"""B12 multisite data: per-site 6-d sequences built with exactly the Kasso procedure (make_seq -> add_derived with the
-Kasso stats -> b2_real -> b3_real). Only hours up to 2020-12-31 are ever read from the csv files.
-Clear sky = pvlib Ineichen at the hour midpoint (the same as the existing Kasso clear-sky array, checked in b12_check).
-
-python -m b1.b12_sites prep NAME...      -> b1/out/b12/site_NAME.pkl  (tr = 6 phases of 2005-2018, ho = 6 phases of 2019-2020)
-python -m b1.b12_sites verify            -> runs target_DK_Kasso.csv through the same code and compares with the Kasso arrays
-python -m b1.b12_sites bins              -> b1/out/b12_bins_outer.json (share of top tokens in the outermost Kasso bins)
-"""
-import csv
+"""Other sites (pretraining of TopM / TopJ): NASA POWER csv -> 6-d sequences built exactly as for Kasso (make_seq -> add_derived with the
+Kasso normalisers -> b2_real -> b3_real). Only hours up to 2020-12-31 are read. Clear sky = pvlib Ineichen at the hour midpoint."""
 import glob
-import json
 import os
-import pickle
-import sys
 
 import numpy as np
 
 from b1.b2core import b2_real
-from b1.b3core import b3_real, targets_np
-from b1.core import NIGHT, TRAIN_END, HOLD_END, make_seq, train_seqs, add_derived
-from b1.prep import OUT
+from b1.b3core import b3_real
+from b1.core import NIGHT, TRAIN_END, HOLD_END, train_seqs, add_derived
 
 D = 'b1/multisite-power'
-ODIR = f'{OUT}/b12'
-TOPT = ['T1', 'T2', 'T3', 'T4', 'S5']
 LAST = np.datetime64('2021-01-01T00', 'h')      # nothing at or after this hour is read
 
 GROUPS = {
@@ -39,10 +26,6 @@ GROUPS['S16'] = GROUPS['S8'] + ['UK_East_Anglia', 'UK_Northumberland', 'UK_Gallo
 GROUPS['S23'] = GROUPS['S16'] + ['UK_Caithness', 'UK_Mid_Wales', 'IE_Mayo', 'PL_West_Pomerania', 'PL_Slupsk', 'LV_Kurzeme', 'SE_Gotland']
 GROUPS['N10+S23'] = GROUPS['N10'] + GROUPS['S23']
 GROUPS['ALL'] = GROUPS['N10'] + GROUPS['S23'] + GROUPS['C8'] + GROUPS['F8'] + ['DE_Lusatia', 'SE_Vastergotland', 'NO_Bergen_region']
-
-
-def all_sites():
-    return sorted(set(GROUPS['ALL']))
 
 
 def site_file(name):
@@ -111,17 +94,6 @@ class SiteSeries:
         return [x[a:b].copy() for x in (self.v, self.ghi, self.cs)]
 
 
-KEEP = ('t0', 'H', 'h', 'given', 'knob', 'doya', 'hoda', 'doyi', 'run')
-
-
-def strip(q):
-    o = {k: q[k] for k in KEEP}
-    b = q['b3']
-    o['b3'] = dict(g=b['g'], tau=b['tau'], sig=b['sig'], A6=b['A6'], A3=b['A3'], cn=b['cn'], Ntot=b['Ntot'],
-                   tok={t: b['tok'][t] for t in TOPT})
-    return o
-
-
 def build(S, st):
     assert S.t0 == np.datetime64('2005-01-01T00', 'h')
     tr = train_seqs(S, TRAIN_END)
@@ -131,82 +103,3 @@ def build(S, st):
         b2_real(q, 'B')
         b3_real(q)
     return tr, ho
-
-
-def prep(name):
-    from b1.b4_prep import load
-    st = load()['st']
-    S = SiteSeries(site_file(name))
-    tr, ho = build(S, st)
-    os.makedirs(ODIR, exist_ok=True)
-    out = dict(name=name, meta=S.meta, tr=[strip(q) for q in tr], ho=[strip(q) for q in ho])
-    tmp = f'{ODIR}/site_{name}.pkl.{os.getpid()}'
-    pickle.dump(out, open(tmp, 'wb'), protocol=4)
-    os.replace(tmp, f'{ODIR}/site_{name}.pkl')
-    print(name, 'tr', [q['H'] // 24 for q in tr], 'ho', [q['H'] // 24 for q in ho], S.meta, flush=True)
-
-
-def load_site(name):
-    return pickle.load(open(f'{ODIR}/site_{name}.pkl', 'rb'))
-
-
-def verify():
-    """target_DK_Kasso.csv through this code vs the existing Kasso sequences (tokens, given, knob, hk)."""
-    from b1.b4_prep import load
-    d = load()
-    S = SiteSeries(f'{D}/power_data/target_DK_Kasso.csv')
-    tr, ho = build(S, d['st'])
-    R = {}
-    for nm, A, B in (('tr', tr, d['tr']), ('ho', ho, d['ho'])):
-        r = {}
-        for p, (qa, qb) in enumerate(zip(A, B)):
-            assert qa['H'] == qb['H'] and qa['t0'] == qb['t0']
-            dd = dict(given=np.abs(qa['given'] - qb['given']).max(), knob=np.abs(qa['knob'] - qb['knob']).max(),
-                      V144=np.abs(qa['h'][144]['V'] - qb['h'][144]['V']).max(),
-                      k144=np.abs(qa['h'][144]['E'] / np.maximum(qa['h'][144]['Ecs'], 1e-9)
-                                  - qb['h'][144]['E'] / np.maximum(qb['h'][144]['Ecs'], 1e-9)).max(),
-                      Ecs144_rel=np.abs(qa['h'][144]['Ecs'] / np.maximum(qb['h'][144]['Ecs'], 1e-9) - 1).max(),
-                      tau=np.abs(qa['b3']['tau'] - qb['b3']['tau']).max(), sig=np.abs(qa['b3']['sig'] - qb['b3']['sig']).max())
-            r[p] = {k: float(v) for k, v in dd.items()}
-        R[nm] = r
-    json.dump(R, open(f'{OUT}/b12_verify.json', 'w'), indent=1)
-    for nm in R:
-        print(nm, {k: max(R[nm][p][k] for p in R[nm]) for k in R[nm][0]}, flush=True)
-
-
-def bins_outer():
-    from b1.b4_prep import load
-    d = load()
-    bins = d['bins3']
-    R = {}
-
-    def share(seqs):
-        out = {}
-        for t in TOPT[:4]:
-            cs = []
-            for q in seqs:
-                dd = q['b3']['tok'][t]
-                i = np.nonzero(dd['ok'])[0]
-                c, f = targets_np(bins, t, dd, i)
-                cs.append(np.asarray(c))
-            c = np.concatenate(cs)
-            nb = int(c.max()) + 1 if len(c) else 32
-            out[t] = dict(lo=float((c == 0).mean()), hi=float((c == 31).mean()), n=len(c))
-        out['mean_lo_hi'] = float(np.mean([out[t]['lo'] + out[t]['hi'] for t in TOPT[:4]]))
-        return out
-    R['Kasso'] = share(d['tr'])
-    for nm in all_sites():
-        R[nm] = share(load_site(nm)['tr'])
-    json.dump(R, open(f'{OUT}/b12_bins_outer.json', 'w'), indent=1)
-    for k, v in R.items():
-        print(k, round(v['mean_lo_hi'], 4), {t: (round(v[t]['lo'], 4), round(v[t]['hi'], 4)) for t in TOPT[:4]})
-
-
-if __name__ == '__main__':
-    if sys.argv[1] == 'prep':
-        for nm in sys.argv[2:]:
-            prep(nm)
-    elif sys.argv[1] == 'verify':
-        verify()
-    elif sys.argv[1] == 'bins':
-        bins_outer()

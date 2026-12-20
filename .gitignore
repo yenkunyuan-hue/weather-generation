@@ -5,8 +5,9 @@ samples/
 # rebuilt on the first run
 b1/out/b4prep.pkl
 b1/out/b6prep_*.pkl
-# outputs of runs
-b1/out/b23/
-b1/out/pack_trace/
+# made by the training stages
+b1/out/b13/data/
+b1/out/b15/data/
 b1/out/**/smk/
+b1/out/**/*_state.pt
 b1/multisite-power/power_data/

@@ -1,14 +1,14 @@
-"""B19 DR-c / DR-p: DF3 (K checkpoint, S1's) fine-tuned to draw the residual around the mean-preserving line f = I(m, 3).
-Target (wind channel): r = (v - f) / V3 = d - g, g = f / V3 - 1 (relative, like the existing d = v / V3 - 1; block mean of r is 0
-because f keeps every 3-h mean). New condition channel (f - 5) / 3 (as the 3-h mean channel), zero-init in the stem.
-f is computed once on each whole real year (real neighbours), then cropped. Solar channel unchanged.
-Sampling (sample_dr): the existing de-mean / v >= 0 scaling act on v = f + V3 r, i.e. on g + r per 3-h block.
-lr = K's df lr / 3, up to 6000 steps (12000 if the holdout is still dropping), EMA 0.995, every 500 steps: Kasso holdout L2.
-python -m b1.b19_dr DR-c | DR-p     -> b1/out/b19/m/COL.pt, COL@STEP.pt, COL.json"""
+"""Hourly diffusion net on residuals: the starting net (b13_train df) fine-tuned to draw the residual around the mean-preserving
+cubic line f = I(m, 3) through the 3-h means.
+Target (wind): r = (v - f) / V3 = d - g, g = f / V3 - 1, d = v / V3 - 1; the block mean of r is 0 because f keeps every 3-h mean.
+Extra condition channel (f - 5) / 3, zero-init in the stem. f is computed once on each whole real year, then cropped. Solar unchanged.
+Sampling (sample_dr): the de-mean and v >= 0 steps act on v = f + V3 r.
+lr = the starting lr / 3, up to 6000 steps (12000 if the holdout is still dropping), EMA 0.995, checked every 500 steps on 2019-2020.
+b21_ar fine-tunes the result (DR-c) once more with the amplitude A_r.
+python -m b1.b19_dr     -> b1/out/b19/m/DR-c.pt, DR-c@STEP.pt, DR-c.json"""
 import copy
 import json
 import os
-import sys
 import time
 
 import numpy as np
@@ -17,7 +17,6 @@ import torch.nn as nn
 from scipy.interpolate import CubicSpline, PchipInterpolator
 
 import b1.b13_train as T
-from b1.b2_df import CROP
 from b1.df import NCOND, abar, loss_fn
 from b1.prep import OUT
 
@@ -26,9 +25,8 @@ SM = bool(os.environ.get('B19_SMOKE'))
 MD = f'{OUT}/b19/m' + ('/smk' if SM else '')
 EVERY, MAX1, MAX2 = (5, 10, 20) if SM else (500, 6000, 12000)
 LR = T.LR['df'] / 3
-KIND = {'DR-c': 'cubic', 'DR-p': 'pchip'}
+KIND = {'DR-c': 'cubic'}
 VMIN = .1
-FCH = NCOND + 1                                  # index of the f channel (after A6)
 
 
 def interp_means(x, K, kind='cubic'):
@@ -120,7 +118,7 @@ def block_exact(r, g, cs, dk):
 
 @torch.no_grad()
 def sample_dr(net, cond, cs, sd, g, x, steps, x0k=None):
-    """b15s_gen.sample_x for DR: x in r units; x0k (B, 2, n) held normalised x0 in r units. -> d_tot = g + r (B, H), dk, x0 (r units)."""
+    """100-step sampling; x in r units; x0k (B, 2, n) held normalised x0 in r units. -> d_tot = g + r (B, H), dk, x0 (r units)."""
     B = cond.shape[0]
     ts = torch.linspace(1, 0, steps + 1, device=cond.device)
     day = (cs > 0).float()
@@ -206,5 +204,4 @@ def main(col):
 
 
 if __name__ == '__main__':
-    for c_ in sys.argv[1].split(','):
-        main(c_)
+    main('DR-c')

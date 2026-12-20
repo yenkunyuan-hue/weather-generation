@@ -1,10 +1,10 @@
-"""B15 shared pieces: month blocks, exact log coordinates, TopM (month -> 6 d) and TopJ (6 d -> 1 d) tokens and networks.
+"""Month blocks, exact log coordinates, TopM (month -> 6 d) and TopJ (6 d -> 1 d) tokens and networks.
 
-Month block = BSEG (12 blocks of 5 six-day segments, the last one 6), the definition already used by T2 / M_b.
+Month block = BSEG (12 blocks of 5 six-day segments, the last one 6).
 Block quantities (population definitions, all from the 6-d quantities, hence exact):
   wind   mu_b = mean m6_j,  sig_b^2 = mean s6_j^2 + mean (m6_j - mu_b)^2  (= variance of the block's daily means)
   solar  weights w_j = Ecs_j / sum Ecs;  K_b = sum w_j k6_j (= E_b / Ecs_b),  sigK_b^2 = sum w_j (sK6_j^2 + (k6_j - K_b)^2)
-  calm   C_b = SU * calendar calm hours of the block (unit of S_year), input as the fraction of the block's calendar hours
+  calm   C_b = SU * calendar calm hours of the block, input as the fraction of the block's calendar hours
 Log coordinates (both levels): x_j = exp(a + b w_j), w = standardised (zero mean, unit std) log x; given w, (a, b) are solved so
   that the weighted mean and std are the given ones (cv is increasing in b: bisection). w -> DCT-II budget tokens tau_k, sign.
 TopM tokens of a block with n segments: RHO = between / (between + within), T1..T(n-2), S of w(m6), V1..V(n-1) = stick-breaking
@@ -19,13 +19,12 @@ import torch.nn.functional as F
 
 from b1.b2core import Bins2
 from b1.b3core import Net3
-from b1.b4core import BSEG, NBLK, SU
-from b1.core import CALM, NB
+from b1.b4core import BSEG, NBLK, SU   # noqa: F401  (BSEG is used by blocks)
+from b1.core import CALM
 from b1.prep import OUT
 
 ODIR = f'{OUT}/b15'
 N6 = 61
-BLEN = np.diff(BSEG)
 BIS = 100
 BMAX = 200.
 

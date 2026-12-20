@@ -1,4 +1,4 @@
-"""B1-DF: 1 h texture inside a fixed 3 h skeleton. Local ops only (ConvNeXt-1D + band attention +-24 h, RoPE)."""
+"""Diffusion network for single hours inside given 3-h means: ConvNeXt-1D and attention within +-24 h (RoPE), v-prediction."""
 import math
 
 import numpy as np
@@ -157,26 +157,3 @@ def loss_fn(net, x0, cond, kmask, gamma=5.0):
     m = torch.stack([torch.ones_like(kmask), kmask], 1)
     e = ((pred - vt) ** 2 * m).sum((1, 2)) / m.sum((1, 2))
     return (w * e).mean()
-
-
-@torch.no_grad()
-def sample(net, cond, cs, sd, steps=100, eta=0.0, gen=None):
-    """cond (B, NCOND, H), cs (B, H) night-masked; sd = (sd_d, sd_dk). Returns d, dk (B, H) projected."""
-    B, _, H = cond.shape
-    x = torch.randn(B, 2, H, device=cond.device, generator=gen)
-    ts = torch.linspace(1, 0, steps + 1, device=cond.device)
-    day = (cs > 0).float()
-    for n in range(steps):
-        t, tn = ts[n], ts[n + 1]
-        ab, abn = abar(t.clamp(min=1e-3)), (abar(tn) if tn > 0 else torch.tensor(1.0, device=cond.device))
-        v = net(x, t.expand(B), cond)
-        x0 = ab.sqrt() * x - (1 - ab).sqrt() * v
-        d, dk = project(x0[:, 0] * sd[0], x0[:, 1] * sd[1] * day, cs)
-        x0 = torch.stack([d / sd[0], dk / sd[1]], 1)
-        if tn <= 0:
-            x = x0
-            break
-        eps = (x - ab.sqrt() * x0) / (1 - ab).sqrt()
-        sig = eta * ((1 - abn) / (1 - ab) * (1 - ab / abn)).sqrt()
-        x = abn.sqrt() * x0 + (1 - abn - sig ** 2).clamp_min(0).sqrt() * eps + sig * torch.randn(x.shape, device=x.device, generator=gen)
-    return x[:, 0] * sd[0], x[:, 1] * sd[1] * day

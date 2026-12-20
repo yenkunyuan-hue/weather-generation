@@ -1,17 +1,11 @@
-"""B15 state layer (sections 3.3, 3.4): per-day count model and within-day chain that read the daily means d-k .. d+k.
-
-K+nb (k = 3): inputs of the B10 count model / B9 p_V without d (kept as they are) with the neighbouring daily means completed to
-d-3..d+3 (log(m / CALM); outside the calendar year: 0 plus a missing flag). Same networks (64-64 MLP), optimiser, epochs and
-checkpoint rule (Kasso holdout 2019-2020) as the K modules (pv 60 epochs wd 1e-4, pc 150 epochs wd 0.1, lr 3e-3).
-k = 1: the control, state NLL only.
-Block conditioning (-c): draw_block = the exact DP of b10_pv2 (transition tables over the previous day's last state, backward over
-(lows used, last state), forward draw) plus log P(sum of the counts = M_b) under the unconstrained model.
-M_b model (-c columns): b9_state.MModel refit on the training years without the 24-d knob features.
-"""
+"""State layer: which 3-h segments are low (< 4.47 m/s). Two small MLPs (64-64) that read the daily means d-3 .. d+3 (log(m / CALM); outside the
+calendar year 0 plus a missing flag), the 6-d mean and spread, and the day of year:
+  pc   number of low segments of the day given the previous day's last state
+  pv   low / high of each segment given the previous segment
+Kasso 2005-2018, AdamW, pv 60 epochs wd 1e-4, pc 150 epochs wd 0.1, lr 3e-3; the epoch with the lowest 2019-2020 loss is kept."""
 import json
 import os
 import pickle
-import sys
 import time
 
 import numpy as np
@@ -19,15 +13,14 @@ import torch
 import torch.nn.functional as F
 
 from b1.b10_gen import feas_k
-from b1.b10_pv2 import NC, chain_counts, day_T, draw_arr
+from b1.b10_pv2 import NC, chain_counts
 from b1.b10core import site10
 from b1.b4core import BSEG, NBLK, SU
-from b1.b9_state import B3, L_of, MModel, M_of, cd_of, mscore
+from b1.b9_state import cd_of
 from b1.b15core import ODIR
 from b1.core import CALM
 
 MDIR = f'{ODIR}/m' if not os.environ.get('B15_SMOKE') else f'{ODIR}/smk/m'
-TRY, HOY = range(2005, 2019), (2019, 2020)
 
 
 # ------------------------------------------------------------------ inputs
@@ -114,30 +107,8 @@ def state_nll(tab, seqs):
     return dict(total=float(np.mean([o[0] for o in out])), count_part=float(np.mean([o[1] for o in out])), per_year=[o[0] for o in out])
 
 
-def k_tables(seed=None):
-    """the same tables from the K modules (B13 K, training seed) or the original p_V / p_V2 (seed None)."""
-    import copy
-    from b1.b10_pv2 import day_feats, load_pv2
-    from b1.b9_gen import load_models
-    from b1.b9_state import x_of
-    pm, cm = load_models()[('V', False)], load_pv2()
-    if seed is not None:
-        import b1.b13_train as T
-        T.dev = 'cpu'
-        pm, cm = copy.copy(pm), copy.copy(cm)
-        pm.net = T.load_net('pv', f'{T.ODIR}/K_pv_K_s{seed}_all.pt')[0].cpu().eval()
-        cm.net = T.load_net('pc', f'{T.ODIR}/K_pc_K_s{seed}_all.pt')[0].cpu().eval()
-
-    def tab(q, dm):
-        nd = len(dm)
-        X, pos, doy = x_of(q, 'V', dm)
-        P1 = pm.table(X, pos, doy)[:, :, 0].reshape(nd, 8, 2)
-        return P1, np.stack([cm.logp(day_feats(q, dm, np.full(nd, c)), dm) for c in (0, 1)], 1)
-    return tab
-
-
 # ------------------------------------------------------------------ training
-def train_nb(seed, ks=(3, 1)):
+def train_nb(seed, ks=(3,)):
     from b1.b4_prep import load
     dev = os.environ.get('B1_DEV', 'cuda')
     D = load()
@@ -213,104 +184,7 @@ def load_nb(seed, k=3):
         n.load_state_dict(d[m])
         setattr(N, m, n.eval())
     return N
-
-
-def nll_table():
-    """state NLL (nats / 3 h step): K seeds and the original vs nb3 / nb1, holdout / eval / train."""
-    from b1.b4_prep import load
-    D = load()
-    S = dict(hold=D['yr_ho'], eval=[D['ev'][Y] for Y in sorted(D['ev'])], train=D['yr_tr'])
-    R = {}
-    for s in (None, 0, 1, 2):
-        t = k_tables(s)
-        R[f'K_s{s}' if s is not None else 'K0'] = {g: state_nll(t, q) for g, q in S.items()}
-    for k in (3, 1):
-        for s in (0, 1, 2):
-            f = f'{MDIR}/nb{k}_s{s}.json'
-            if os.path.exists(f):
-                J = json.load(open(f))
-                R[f'nb{k}_s{s}'] = {g: J[f'nll_{g}'] for g in S}
-    json.dump(R, open(f'{ODIR}/state_nll.json', 'w'), indent=1)
-    for n, r in R.items():
-        print(n, {g: (round(v['total'], 4), round(v['count_part'], 4)) for g, v in r.items()}, flush=True)
-
-
-# ------------------------------------------------------------------ sampling
-def states_free(P1, LPC, rng, c0=0):
-    nd = len(P1)
-    c, cp = np.zeros(nd * 8, int), c0
-    for d in range(nd):
-        T = day_T(P1[d], LPC[d])[cp].ravel()
-        n, cl = divmod(rng.choice(len(T), p=T / T.sum()), 2)
-        c[d * 8:(d + 1) * 8] = draw_arr(P1[d], cp, n, cl, rng)
-        cp = int(cl)
-    return c
-
-
-def draw_block(P1, LPC, c0, M, rng, beta_one=False):
-    """b10_pv2.draw_stretch2 with the log scale of beta kept: -> states, M used, log P(sum n = M | c0) (before any change of M).
-    beta_one: beta := 1 (unconstrained draw through the same code, check 6.3)."""
-    nd = len(P1)
-    Ts = [day_T(P1[d], LPC[d]) for d in range(nd)]
-    R = nd * 8 + 1
-    beta = np.zeros((nd + 1, R, 2))
-    beta[nd, 0, :] = 1.
-    ls = 0.
-    for d in range(nd - 1, -1, -1):
-        T, nx = Ts[d], beta[d + 1]
-        for n in range(NC):
-            beta[d, n:] += nx[:R - n] @ T[:, n, :].T
-        s = beta[d].max()
-        beta[d] /= s
-        ls += np.log(s)
-    tot = beta[0, :, c0]
-    Mu = int(min(max(M, 0), R - 1))
-    logp = float(np.log(tot[Mu]) + ls) if tot[Mu] > 0 else -np.inf
-    if not tot[Mu] > 0:
-        ok = np.nonzero(tot > 0)[0]
-        Mu = int(ok[np.argmin(np.abs(ok - M))])
-    out, c, r = np.zeros(nd * 8, int), c0, Mu
-    for d in range(nd):
-        w = np.zeros((NC, 2))
-        if beta_one:
-            w = Ts[d][c].copy()
-        else:
-            m = min(NC, r + 1)
-            w[:m] = Ts[d][c, :m] * beta[d + 1, r - np.arange(m)]
-        w = w.ravel()
-        n, cl = divmod(rng.choice(len(w), p=w / w.sum()), 2)
-        out[d * 8:(d + 1) * 8] = draw_arr(P1[d], c, n, cl, rng)
-        c, r = int(cl), r - n
-    return out, Mu, logp
-
-
-def states_block(P1, LPC, M, rng):
-    """one year, block by block with the last state carried over. -> states, M used (12,), log P (12,)."""
-    nd = len(P1)
-    c, c0 = np.zeros(nd * 8, int), 0
-    Mu, lp = np.zeros(NBLK, int), np.zeros(NBLK)
-    for b in range(NBLK):
-        a, e = B3[b] // 8, min(B3[b + 1], nd * 8) // 8
-        s, Mu[b], lp[b] = draw_block(P1[a:e], LPC[a:e], c0, int(M[b]), rng)
-        c[a * 8:e * 8] = s
-        c0 = int(s[-1])
-    return c, Mu, lp
-
-
 # ------------------------------------------------------------------ M_b from the block calm (no knob)
-def mb_feats(q, Cabs, dm):
-    """Cabs (12,) = SU * calm hours per block; q: only m6, s6, doya, ndays are read."""
-    nd = q['ndays']
-    m6, s6 = q['h'][144]['V'], q['given'][:, 0]
-    hrs = np.array([24 * (min(BSEG[b + 1] * 6, nd) - BSEG[b] * 6) for b in range(NBLK)], float)
-    out = []
-    for b in range(NBLK):
-        i = np.arange(BSEG[b], BSEG[b + 1])
-        ctr = (BSEG[b] + BSEG[b + 1]) * 144 // 2
-        x = dm[BSEG[b] * 6:min(BSEG[b + 1] * 6, nd)]
-        out.append([Cabs[b] / SU / hrs[b], m6[i].mean(), m6[i].std(), m6[i].min(), m6[i].max(), s6[i].mean(), s6[i].max(), np.sin(q['doya'][ctr]),
-                    np.cos(q['doya'][ctr]), len(i), (m6[i] < CALM).mean(), (x < CALM).mean(), np.quantile(x, .1), np.quantile(x, .25)])
-    return np.array(out)
 
 
 def calm_blocks(q):
@@ -318,31 +192,3 @@ def calm_blocks(q):
     nd = q['ndays']
     c = (q['v'][:nd * 24] < CALM)
     return np.array([SU * int(c[BSEG[b] * 144:min(BSEG[b + 1] * 144, nd * 24)].sum()) for b in range(NBLK)])
-
-
-def mb_model():
-    f = f'{ODIR}/mb.pkl'
-    if os.path.exists(f):
-        return pickle.load(open(f, 'rb'))
-    from b1.b4_prep import load
-    D = load()
-    tr, ho = D['yr_tr'], D['yr_ho']
-    X = {n: [mb_feats(q, calm_blocks(q), q['h'][24]['V'][:q['ndays']]) for q in s] for n, s in (('tr', tr), ('ho', ho))}
-    y, L = ({n: [g(q) for q in s] for n, s in (('tr', tr), ('ho', ho))} for g in (M_of, L_of))
-    cand = {r: MModel('V', r).fit(X['tr'], y['tr'], L['tr']) for r in ('ridge', 'gbr')}
-    sc = {r: mscore(m, X['ho'], y['ho'], L['ho']) for r, m in cand.items()}
-    best = min(sc, key=lambda r: sc[r]['rmse'])
-    os.makedirs(ODIR, exist_ok=True)
-    tmp = f'{f}.{os.getpid()}'
-    pickle.dump(cand[best], open(tmp, 'wb'))
-    os.replace(tmp, f)
-    json.dump(dict(chosen=best, hold=sc, res_std=float(cand[best].res.std())), open(f'{ODIR}/mb.json', 'w'), indent=1)
-    print('M_b', best, sc, flush=True)
-    return cand[best]
-
-
-if __name__ == '__main__':
-    if sys.argv[1] == 'nll':
-        nll_table()
-    elif sys.argv[1] == 'mb':
-        mb_model()

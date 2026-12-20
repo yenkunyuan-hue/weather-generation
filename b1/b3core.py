@@ -1,13 +1,7 @@
-"""B3 (task 2026-12-11, round 3): smooth-by-default coordinates, down pass only.
-
-Top (6 d -> 1 d, wind): u = days - m6, SS = 6 s6^2; DCT-II basis phi_1..phi_5 (phi_1 rising);
-  tau1 = g c1 / sqrt(SS), tau_k = c_k / sqrt(SS - sum_{j<k} c_j^2) (k = 2..4), sig5 = sign(c5); g = sign(m6_next - m6_prev) (+1 if 0 / missing).
-Lower wind splits (1 d -> 12 h -> 6 h -> 3 h): f_base = 1/2 - (p_R - p_L) / (16 p) clipped [.05, .95]; r = logit(f) - logit(f_base).
-k splits: B2 share tokens.  A6: B2.  AR-last: A3 (RMS of d in a 3 h segment), theta3 (angle on e1, e2).
-B3-c: calm-hour tree. Year -> 6-d segments (TopNet, token 'CY', relative inputs, random intervals in training);
-  6 d -> 3 d -> 1 d -> 12 h -> 6 h -> 3 h (lower net, C1..C5). Token = position of N_a in [max(0, N - H_b), min(N, H_a)];
-  N <= 8: integer class (coarse head), else two-step bins of the position fraction.
-"""
+"""Token network (Net3: one Transformer trunk, coarse head, fine head that reads the coarse bin) and its inputs: query, parent and its
+neighbours, children already drawn on the left, coarser levels.
+Wind splits: f = left child mean / (2 parent mean); f_base = 1/2 - (p_R - p_L) / (16 p), clipped to [.05, .95], from the neighbouring parents.
+Solar splits: share of the parent's energy."""
 import math
 
 import numpy as np
@@ -15,7 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from b1.b2core import A6_EPS, Bins2, _seg2, a6_of, derived_fw, pstart
+from b1.b2core import A6_EPS, _seg2, a6_of, derived_fw, pstart
 from b1.core import CALM, CANON, KI, LEVEL_OF, NB, SPL, ARBlock, agg, children, n_of
 
 _n = np.arange(6)
@@ -32,10 +26,8 @@ LI = {t: n for n, t in enumerate(LOWT)}
 TI_TOP = {t: n for n, t in enumerate(TOPT)}
 SPLIT3 = {'K1': (0, 1), 'K2a': (1, 1), 'K2b': (2, 1), 'W3': (3, 0), 'K3': (3, 1), 'W4': (4, 0), 'K4': (4, 1), 'W5': (5, 0),
           'K5': (5, 1), 'C1': (0, 2), 'C2a': (1, 2), 'C2b': (2, 2), 'C3': (3, 2), 'C4': (4, 2), 'C5': (5, 2)}
-CALMT = ['C1', 'C2a', 'C2b', 'C3', 'C4', 'C5']
 TOPREG = ['K1', 'K2a', 'K2b', 'C1', 'C2a', 'C2b']     # tokens drawn inside the 6-d loop
 FEAT3, NQ3, ROLES3 = 32, 28, 10
-FEATT, ROLEST = 24, 13
 
 
 def klen(K):
@@ -67,29 +59,6 @@ def top_tokens(days, m6, g):
     ok5 = rem > 1e-8
     sig = np.where(c[:, 4] < 0, -1., 1.)
     return tau, ok, sig, ok5
-
-
-def top_days_np(m6, SS, tau, sig, g):
-    rem = np.clip(SS, 0, None).astype(np.float64)
-    cs = []
-    for k in range(4):
-        ck = tau[:, k] * (g if k == 0 else 1) * np.sqrt(rem)
-        cs.append(ck)
-        rem = np.clip(rem - ck ** 2, 0, None)
-    cs.append(sig * np.sqrt(rem))
-    return m6[:, None] + np.stack(cs, 1) @ PHI
-
-
-def top_days(m6, SS, tau, sig, g):
-    """torch: m6, SS, sig, g (B,), tau (B, 4) -> (B, 6)."""
-    rem = SS.clamp_min(0)
-    cs = []
-    for k in range(4):
-        ck = tau[:, k] * (g if k == 0 else 1) * rem.sqrt()
-        cs.append(ck)
-        rem = (rem - ck ** 2).clamp_min(0)
-    cs.append(sig * rem.sqrt())
-    return m6[:, None] + torch.stack(cs, 1) @ torch.tensor(PHI, dtype=m6.dtype, device=m6.device)
 
 
 # ---------------------------------------------------------------- residual r (lower wind splits)
@@ -127,17 +96,6 @@ def calm_tok(N, Na, Ha, Hb):
     return frac, ok, N <= SMALLN, (Na - lo).astype(np.int64)
 
 
-def calm_decode(N, Ha, Hb, small, c, x):
-    """torch: N (B,) totals, x fraction (two-step decode), c coarse class (small: integer class) -> N_a."""
-    lo, hi = (N - Hb).clamp_min(0), torch.minimum(N, torch.as_tensor(Ha, dtype=N.dtype, device=N.device))
-    Na = torch.where(small, lo + c.to(N.dtype), lo + torch.round(x * (hi - lo)))
-    return torch.minimum(torch.maximum(Na, lo), hi)
-
-
-def cy_split(L):
-    return (L + 1) // 2
-
-
 # ---------------------------------------------------------------- AR-last
 def a3_tokens(v, V3):
     r = np.repeat(V3, 3)[:len(v)]
@@ -145,12 +103,6 @@ def a3_tokens(v, V3):
     A3 = np.sqrt((d ** 2).mean(1))
     th = np.arctan2(d @ E2, d @ E1) % (2 * np.pi)
     return A3, th, V3 > 0, (V3 > 0) & (A3 > 1e-6)
-
-
-def a3_d(A3, th):
-    """torch -> d (B, 3)."""
-    e1, e2 = (torch.tensor(e, dtype=A3.dtype, device=A3.device) for e in (E1, E2))
-    return math.sqrt(3) * A3[:, None] * (torch.cos(th)[:, None] * e1 + torch.sin(th)[:, None] * e2)
 
 
 # ---------------------------------------------------------------- per-sequence real tokens
@@ -186,22 +138,6 @@ def b3_real(q):
         tok[f'T{k + 1}'] = dict(x=tau[:, k], ok=okt[:, k])
     tok['S5'] = dict(x=(sig > 0).astype(np.float64), ok=ok5, small=np.ones(n6, bool), cls=(sig > 0).astype(np.int64))
     q['b3'] = dict(tok=tok, g=g, cn=cn, tau=tau, sig=sig, A6=A6, A3=A3, th3=th, Ntot=float(calm.sum()))
-
-
-def fit_bins3(seqs, cy_fracs):
-    bins = {}
-    for t in TOPT + LOWT:
-        if t in ('S5', 'CY'):
-            continue
-        xs = []
-        for q in seqs:
-            d = q['b3']['tok'][t]
-            m = d['ok'] & ~d.get('small', np.zeros(len(d['ok']), bool))
-            xs.append(d['x'][m])
-        x = np.concatenate(xs)
-        bins[t] = Bins2(x if len(x) else np.linspace(0, 1, 1025))      # C5: N <= 6, always integer classes
-    bins['CY'] = Bins2(cy_fracs)
-    return bins
 
 
 def targets_np(bins, t, d, sel):
@@ -399,126 +335,6 @@ def build3(ts, typ, b, i, drop=None, a6=(0., 1.)):
     cond = torch.stack([torch.sin(dy), torch.cos(dy), torch.sin(2 * dy), torch.cos(2 * dy),
                         torch.sin(hr), torch.cos(hr), torch.sin(2 * hr), torch.cos(2 * hr)], -1)
     return x, role, torch.stack(masks, 1), cond
-
-
-# ---------------------------------------------------------------- TopNet tokens
-def build_top(ts, typ, b, j, drop=None):
-    """tau / sig5 tokens of 6-d segment j. Tokens: query, segments j-4..j+4 (given), previous segment's days, knob,
-    this segment's daily calm fractions (B3-c)."""
-    Q, dev = len(b), ts.dev
-    n6 = torch.div(ts.nh[b], 144, rounding_mode='floor')
-    F0 = torch.zeros(Q, dtype=torch.bool, device=dev)
-    dg = drop if drop is not None else torch.zeros(Q, 2, device=dev)
-    toks, masks = [None], [F0]
-    co = float(ts.calm_on)
-    N6 = ts.given.shape[1]
-    for d in range(-4, 5):
-        jj = j + d
-        ok = (jj >= 0) & (jj < n6)
-        jc = jj.clamp(0, N6 - 1)
-        X = ts.hk[144][b, jc]
-        k6 = torch.where(X[:, 2] > 0, X[:, 1] / X[:, 2].clamp_min(1e-6), torch.zeros_like(X[:, 1]))
-        G = ts.given[b, jc] * (1 - dg[:, 1:2])
-        z = torch.zeros_like(k6) + d / 4
-        toks.append(torch.stack([(ts.m6raw[b, jc] - 5) / 3, G[:, 0], k6, G[:, 1], z, (z == 0).float(),
-                                 co * cfrac(ts, 144, b, jc), ts.g[b, jc]], -1))
-        masks.append(~ok)
-    jp = (j - 1).clamp(min=0)
-    dp = ts.hk[24][b[:, None], 6 * jp[:, None] + torch.arange(6, device=dev), 0]
-    mp = ts.m6raw[b, jp][:, None]
-    sp = ts.s6raw[b, jp][:, None].clamp_min(.1)
-    toks.append(torch.cat([(dp - 5) / 3, (dp - mp) / sp], -1)), masks.append(j < 1)
-    toks.append(ts.knob[b, j.clamp(max=N6 - 1)] * (1 - dg[:, 0:1])), masks.append(F0)
-    cd = ts.cn[24][b[:, None], 6 * j[:, None] + torch.arange(6, device=dev)] / 24
-    toks.append(cd * co), masks.append(torch.full((Q,), not ts.calm_on, device=dev))
-    n = TI_TOP[typ]
-    qf = torch.zeros(Q, 16, device=dev)
-    T = ts.tau[b, j]
-    known = (torch.arange(4, device=dev) < n).float()
-    qf[:, 0:4] = T * known
-    qf[:, 4] = ts.g[b, j]
-    qf[:, 5] = (ts.m6raw[b, j] - 5) / 3
-    qf[:, 6] = ts.s6raw[b, j] / 3
-    qf[:, 7] = co * cfrac(ts, 144, b, j)
-    qf[:, 8:10] = dg
-    toks[0] = qf
-    x = torch.stack([F.pad(t, (0, FEATT - t.shape[-1])) for t in toks], 1)
-    role = torch.cat([torch.tensor([0], device=dev), 1 + torch.arange(9, device=dev), torch.tensor([10, 11, 12], device=dev)])
-    tci = (144 * j + 72).clamp(max=ts.doya.shape[1] - 1)
-    dy = ts.doya[b, tci]
-    cond = torch.stack([torch.sin(dy), torch.cos(dy), torch.sin(2 * dy), torch.cos(2 * dy)], -1)
-    return x, role, torch.stack(masks, 1), cond
-
-
-class CYData:
-    """per-sequence cumulative sums over 6-d segments for the year calm tree (raw m6, s6, calm hours, doy angle)."""
-
-    def __init__(self, seqs, dev):
-        n6 = max(q['H'] // 144 for q in seqs)
-        P = lambda f: torch.tensor(np.stack([np.pad(np.r_[0, np.cumsum(f(q))], (0, n6 - q['H'] // 144))
-                                             for q in seqs]), dtype=torch.float64, device=dev)
-        self.cm = P(lambda q: q['h'][144]['V'])
-        self.cs = P(lambda q: q['given'][:, 0])
-        self.cc = P(lambda q: q['b3']['cn'][144])
-        self.doy = torch.tensor(np.stack([np.pad(q['doya'][72::144], (0, n6 - q['H'] // 144)) for q in seqs]),
-                                dtype=torch.float32, device=dev)
-        self.n6 = torch.tensor([q['H'] // 144 for q in seqs], device=dev)
-        self.dev = dev
-
-    def rand(self, n, gen, Lmax=61):
-        b = torch.randint(0, len(self.n6), (n,), device=self.dev, generator=gen)
-        Lm = self.n6[b].clamp(max=Lmax)
-        L = 2 + (torch.rand(n, device=self.dev, generator=gen) * (Lm - 1).float()).long()
-        a = (torch.rand(n, device=self.dev, generator=gen) * (self.n6[b] - L + 1).float()).long()
-        return b, a, L
-
-    def stats(self, b, a, L, N=None):
-        """-> query features (Q, FEATT), cond (Q, 4), N, Na (real), Ha, Hb (hours)."""
-        La = cy_split(L)
-        m = lambda c, x, y: (c[b, y] - c[b, x]).float()
-        e = a + L
-        h = a + La
-        Np = m(self.cc, a, e) if N is None else N
-        Na = m(self.cc, a, h)
-        mP, mA, mB = m(self.cm, a, e) / L, m(self.cm, a, h) / La, m(self.cm, h, e) / (L - La)
-        sP, sA, sB = m(self.cs, a, e) / L, m(self.cs, a, h) / La, m(self.cs, h, e) / (L - La)
-        Ha, Hb = 144 * La.float(), 144 * (L - La).float()
-        dA = self.doy[b, torch.div(a + h - 1, 2, rounding_mode='floor').clamp(max=self.doy.shape[1] - 1)]
-        dB = self.doy[b, torch.div(h + e - 1, 2, rounding_mode='floor').clamp(max=self.doy.shape[1] - 1)]
-        dP = self.doy[b, torch.div(a + e - 1, 2, rounding_mode='floor').clamp(max=self.doy.shape[1] - 1)]
-        lo, hi = (Np - Hb).clamp_min(0), torch.minimum(Np, Ha)
-        qf = torch.stack([Np / (Ha + Hb), torch.log2(L.float()) / 6, La.float() / L.float(), mA / mP.clamp_min(1e-3),
-                          mB / mP.clamp_min(1e-3), sA / sP.clamp_min(1e-3), sB / sP.clamp_min(1e-3),
-                          torch.sin(dA), torch.cos(dA), torch.sin(dB), torch.cos(dB), (Np <= SMALLN).float(),
-                          torch.where(Np <= SMALLN, Np / SMALLN, torch.zeros_like(Np)), lo / Ha, hi / Ha, (mP - 5) / 3], -1)
-        cond = torch.stack([torch.sin(dP), torch.cos(dP), torch.sin(2 * dP), torch.cos(2 * dP)], -1)
-        return qf, cond, Np, Na, Ha, Hb
-
-
-def cy_tokens(qf, cond):
-    Q, dev = qf.shape[0], qf.device
-    x = torch.zeros(Q, ROLEST, FEATT, device=dev)
-    x[:, 0, :qf.shape[1]] = qf
-    mask = torch.ones(Q, ROLEST, dtype=torch.bool, device=dev)
-    mask[:, 0] = False
-    role = torch.cat([torch.tensor([0], device=dev), 1 + torch.arange(9, device=dev), torch.tensor([10, 11, 12], device=dev)])
-    return x, role, mask, cond
-
-
-def cy_targets(bins, Np, Na, Ha, Hb):
-    lo, hi = (Np - Hb).clamp_min(0), torch.minimum(Np, Ha)
-    ok = hi > lo
-    small = Np <= SMALLN
-    frac = torch.where(ok, (Na - lo) / (hi - lo).clamp_min(1), torch.zeros_like(Na)).cpu().numpy()
-    c = bins.coarse(frac)
-    f = bins.fine(frac, c)
-    cls = (Na - lo).long()
-    dev = Np.device
-    c = torch.where(small, cls, torch.tensor(c, device=dev))
-    f = torch.where(small, torch.full_like(cls, -100), torch.tensor(f, device=dev))
-    return c, f, ok
-
-
 # ---------------------------------------------------------------- networks
 class Net3(nn.Module):
     def __init__(self, feat, nroles, ntypes, ncond, d=96, heads=4, nblk=3, p=0.1):
@@ -546,11 +362,3 @@ class Net3(nn.Module):
     def forward(self, x, role, mask, cond, typ, cbin):
         hq = self.trunk(x, role, mask, cond, typ)
         return self.head_c(hq), self.fine(hq, cbin.clamp_min(0))
-
-
-def AR3():
-    return Net3(FEAT3, ROLES3, len(LOWT), 8)
-
-
-def TopNet():
-    return Net3(FEATT, ROLEST, len(TOPT), 4, d=64, heads=4, nblk=2, p=0.2)
