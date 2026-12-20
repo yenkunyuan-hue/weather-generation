@@ -1,0 +1,8 @@
+# Versions the results were produced with (Python 3.12.3, one NVIDIA GPU):
+#   torch 2.12.0a0 (NVIDIA container build), numpy 2.1.0, scipy 1.17.1, pandas 3.0.2, pvlib 0.16.1
+torch
+numpy
+scipy
+pandas
+pvlib
+scikit-learn
