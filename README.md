@@ -52,14 +52,14 @@ You need one NVIDIA GPU. Run from the repository root:
 
 ```bash
 pip install -r requirements.txt
-python -m b1.generate --years 2024 --n 4 --seed 1
+python -m windgen.generate --years 2024 --n 4 --seed 1
 ```
 
 On a Slurm cluster:
 
 ```bash
 mkdir -p logs
-CONTAINER=/path/to/image.sif sbatch -p <partition> slurm/job.sbatch b1.generate --years 2024 --n 4
+CONTAINER=/path/to/image.sif sbatch -p <partition> slurm/job.sbatch windgen.generate --years 2024 --n 4
 ```
 
 | Option | Meaning | Default |
@@ -72,7 +72,7 @@ CONTAINER=/path/to/image.sif sbatch -p <partition> slurm/job.sbatch b1.generate 
 The output is one file per synthetic year, `samples/<year>/<year>_s<seed>_<number>.csv`, with the columns `time_utc, wind_ms, ghi_wm2`, plus `samples/manifest.csv`. **All samples are written, including those with a month outside the tolerance. Check the `passed` column before use**, and read the note on GHI peaks in [5.2](#52-known-problems).
 
 - **Time:** about 16 s per synthetic year in large batches (168 at once). Two to four samples take about 5–10 minutes.
-- **First run:** unpacks the data and builds a cache, about 420 MB on disk.
+- **First run:** unpacks the data, about 90 MB on disk.
 
 ## 3 How it works
 
@@ -288,61 +288,60 @@ Wind speed (WS50M, MERRA-2) and solar irradiance (ALLSKY_SFC_SW_DWN, CERES SYN1d
 
 ### 7.1 Weights
 
-All under `b1/out/`:
+All in `weights/`:
 
 | Part | File | Parameters |
 |---|---|---|
-| TopM | `b15/m/M_A_s0.pt` | 173,568 |
-| TopJ | `b15/m/J_A_s0.pt` | 170,432 |
-| State | `b15/m/nb3_s0.pkl` | two very small networks |
-| Daily rhythm M | `b6_M_v3.pt` | 7,551 |
-| W3, W4, W5 | `b20/m/F.pt` | 3 × 538,354 |
-| K (solar) | `b13/m/K_low_K_s0_K.pt` | 538,048 |
-| AR-A | `b21/ar/AR-A@1000.pt` | 538,354 |
-| AR-D | `b21/ar/AR-D@1000.pt` | 840,194 |
-| Boundary factors ([3.4](#34-continuity-looking-back-across-and-ahead)) | `b6_w_r1.pkl` | a few coefficients |
+| TopM | `topm.pt` | 173,568 |
+| TopJ | `topj.pt` | 170,432 |
+| State | `state.pt` | two very small networks |
+| Daily rhythm M | `daily_rhythm.pt` | 7,551 |
+| W3, W4, W5 | `wind.pt` | 3 × 537,376 |
+| K (solar) | `solar.pt` | 537,280 |
+| AR-A | `amplitude.pt` | 537,376 |
+| AR-D | `hourly.pt` | 840,194 |
+| Boundary factors ([3.4](#34-continuity-looking-back-across-and-ahead)) | `boundary.pt` | a few coefficients |
 
-- **Constants:** `b15/bins.pkl`, `b6_site_stats.json`, `b10_site.json`, `df_sd.pt`.
-- **Starting points for training:** `b13/m/K_low_K_s0_{W3,W4,W5,A6}.pt`, `b13/m/K_df_K_s0_all.pt`, `b19/m/DR-c.pt`. The W3–W5 files are also read when generation starts.
-- **Data:** `b4prep.pkl.gz`, the Kassø series 2005–2025 with the values of every level.
+- **Constants and bins:** `constants.json`, `month_bins.pt`.
+- **Starting points for training:** `start/`. Generation does not need them.
+- **Data:** `data.pkl.gz`, the Kassø series 2005–2025 with the values of every level and the token bins.
 
 `.pt` and `.pkl` files can run code when they are loaded. Only use files from a source you trust.
 
 ### 7.2 Code
 
+All in `windgen/`:
+
 | File | Content |
 |---|---|
-| `b1/generate.py` | **Start here**: generates and writes the csv files |
-| `b1/blocks.py` | Month by month: steps 1–3 and 5, drawing ahead, continuing, the safeguard |
-| `b1/skeleton.py` | Step 4: halving of wind and solar, boundary factors, all-low days; amplitude A_r |
-| `b1/b15core.py`, `b1/b15_train.py` | TopM and TopJ |
-| `b1/b15_state.py`, `b1/b10_*.py`, `b1/b9_state.py` | State |
-| `b1/b20_lib.py`, `b1/b20_w.py` | W3–W5: inputs and training |
-| `b1/b19_dr.py`, `b1/b21_ar.py` | Smooth line, AR-A, AR-D |
-| `b1/b6core.py`, `b1/b6_m.py`, `b1/b9_low.py` | Daily rhythm M and inputs of the halving networks |
-| `b1/b13_train.py`, `b1/b13_data.py`, `b1/b12_sites.py` | Starting networks, data of the other sites |
-| Other files in `b1/` | Shared parts: data, bins, network types |
-| `b1/multisite-power/` | Site list and NASA POWER download script |
-
-The numbers in file names are development rounds. The stored weights refer to these names.
+| `generate.py` | **Start here**: generates and writes the csv files |
+| `blocks.py` | Month by month: steps 1–3 and 5, drawing ahead, continuing, the safeguard |
+| `splits.py` | Step 4: halving of wind and solar, boundary factors, all-low days; amplitude A_r |
+| `month.py` | TopM and TopJ |
+| `state.py` | State, with its training |
+| `inputs.py` | What the halving networks see; the networks; daily rhythm M |
+| `hourly.py` | Smooth line and diffusion network |
+| `tokens.py`, `segments.py`, `data.py` | Shared parts: bins and token network, time segments, data |
+| `train_month.py`, `train_start.py`, `train_wind.py`, `train_hourly.py` | Training, with the shared `training.py` |
+| `sites.py` | The 52 other sites of `sites/sites.csv`: download and preparation |
 
 ### 7.3 Retraining
 
-The training scripts skip work whose result already exists, so **move the matching `.pt`, `.pkl` and `.json` files away first**.
+The training scripts **overwrite the files in `weights/`**; keep a copy. With `WINDGEN_QUICK=1` they make only a few steps and write to `weights/quick/`, which is a quick test of the installation.
 
-| Step | Command | Needs |
-|---|---|---|
-| 1. Download sites | `cd b1/multisite-power && python download_power.py candidate-sites.csv power_data` | internet; about 213 MB |
-| 2. Prepare sites | `python -m b1.b13_data NAME...`, then `python -m b1.b15_train data Kasso NAME...` (names: `GROUPS['ALL']` in `b1/b12_sites.py`) | step 1 |
-| 3. TopM, TopJ | `python -m b1.b15_train top M A 0`, `python -m b1.b15_train top J A 0` | step 2 |
-| 4. State | `python -m b1.b15_train nb 0` | – |
-| 5. Starting networks | `python -m b1.b13_train low`, `python -m b1.b13_train df` | – |
-| 6. W3–W5 | `python -m b1.b20_w` | `low` from step 5 |
-| 7. Residual diffusion | `python -m b1.b19_dr` | `df` from step 5 |
-| 8. AR-A, AR-D | `python -m b1.b21_ar` | steps 5 and 7 |
+| Step | Command | Needs | Writes |
+|---|---|---|---|
+| 1. Download sites | `python -m windgen.sites download` | internet; about 160 MB | `sites/power/` |
+| 2. Prepare sites | `python -m windgen.sites prepare` | step 1 | `sites/daily/` |
+| 3. TopM, TopJ | `python -m windgen.train_month M`, then `python -m windgen.train_month J` | step 2 | `topm.pt`, `topj.pt` |
+| 4. State | `python -m windgen.state` | – | `state.pt` |
+| 5. Starting networks | `python -m windgen.train_start splits`, `python -m windgen.train_start hourly` | – | `solar.pt`, `start/` |
+| 6. W3–W5 | `python -m windgen.train_wind` | `splits` from step 5 | `wind.pt` |
+| 7. Residual diffusion | `python -m windgen.train_hourly residual` | `hourly` from step 5 | `start/residual.pt` |
+| 8. AR-A, then AR-D | `python -m windgen.train_hourly amplitude`, `python -m windgen.train_hourly final` | steps 5 and 7 | `amplitude.pt`, `hourly.pt` |
 
 - **Only W3–W5 and the last stage:** steps 6 and 8 are enough, a few minutes to a quarter of an hour on one GPU.
-- **Not rebuildable from here:** `b4prep.pkl.gz` (computed from raw arrays that are not included), the daily rhythm M and the boundary factors. They are supplied ready to use.
+- **Not rebuildable from here:** `data.pkl.gz` (computed from raw arrays that are not included), the daily rhythm M and the boundary factors. They are supplied ready to use.
 - **Evaluation scripts** are not included, only their results.
 
 ---
@@ -401,14 +400,14 @@ The training scripts skip work whose result already exists, so **move the matchi
 
 ```bash
 pip install -r requirements.txt
-python -m b1.generate --years 2024 --n 4 --seed 1
+python -m windgen.generate --years 2024 --n 4 --seed 1
 ```
 
 在 Slurm 集群上：
 
 ```bash
 mkdir -p logs
-CONTAINER=/path/to/image.sif sbatch -p <partition> slurm/job.sbatch b1.generate --years 2024 --n 4
+CONTAINER=/path/to/image.sif sbatch -p <partition> slurm/job.sbatch windgen.generate --years 2024 --n 4
 ```
 
 | 参数 | 含义 | 默认 |
@@ -421,7 +420,7 @@ CONTAINER=/path/to/image.sif sbatch -p <partition> slurm/job.sbatch b1.generate 
 每个合成年一个文件：`samples/<年>/<年>_s<种子>_<序号>.csv`，列为 `time_utc, wind_ms, ghi_wm2`；另有 `samples/manifest.csv`。**所有样本都会写出，包括有月份超出容差的。使用前请看 `passed` 列**，并阅读 [5.2](#52-已知问题) 里关于 GHI 峰值的说明。
 
 - **耗时：** 大批量时每个合成年约 16 s（一次 168 条）。只生成 2–4 条约需 5–10 分钟。
-- **第一次运行：** 会解压数据并建立缓存，约占 420 MB 磁盘。
+- **第一次运行：** 会解压数据，约占 90 MB 磁盘。
 
 ## 3 工作原理
 
@@ -637,59 +636,58 @@ CONTAINER=/path/to/image.sif sbatch -p <partition> slurm/job.sbatch b1.generate 
 
 ### 7.1 权重
 
-都在 `b1/out/` 下：
+都在 `weights/` 下：
 
 | 部分 | 文件 | 参数量 |
 |---|---|---|
-| TopM | `b15/m/M_A_s0.pt` | 173,568 |
-| TopJ | `b15/m/J_A_s0.pt` | 170,432 |
-| 状态层 | `b15/m/nb3_s0.pkl` | 两个很小的网络 |
-| 日变化 M | `b6_M_v3.pt` | 7,551 |
-| W3、W4、W5 | `b20/m/F.pt` | 3 × 538,354 |
-| K（太阳） | `b13/m/K_low_K_s0_K.pt` | 538,048 |
-| AR-A | `b21/ar/AR-A@1000.pt` | 538,354 |
-| AR-D | `b21/ar/AR-D@1000.pt` | 840,194 |
-| 边界系数（[3.4](#34-连续性往回看往两边看往前看)） | `b6_w_r1.pkl` | 少数几个系数 |
+| TopM | `topm.pt` | 173,568 |
+| TopJ | `topj.pt` | 170,432 |
+| 状态层 | `state.pt` | 两个很小的网络 |
+| 日变化 M | `daily_rhythm.pt` | 7,551 |
+| W3、W4、W5 | `wind.pt` | 3 × 537,376 |
+| K（太阳） | `solar.pt` | 537,280 |
+| AR-A | `amplitude.pt` | 537,376 |
+| AR-D | `hourly.pt` | 840,194 |
+| 边界系数（[3.4](#34-连续性往回看往两边看往前看)） | `boundary.pt` | 少数几个系数 |
 
-- **常数：** `b15/bins.pkl`、`b6_site_stats.json`、`b10_site.json`、`df_sd.pt`。
-- **训练起点：** `b13/m/K_low_K_s0_{W3,W4,W5,A6}.pt`、`b13/m/K_df_K_s0_all.pt`、`b19/m/DR-c.pt`。其中 W3–W5 的文件在生成启动时也会读取。
-- **数据：** `b4prep.pkl.gz`，Kassø 2005–2025 的序列和各层的值。
+- **常数和分格：** `constants.json`、`month_bins.pt`。
+- **训练起点：** `start/`，生成时用不到。
+- **数据：** `data.pkl.gz`，Kassø 2005–2025 的序列、各层的值和分格。
 
 `.pt` 和 `.pkl` 文件在加载时可以执行代码，请只使用可信来源的文件。
 
 ### 7.2 代码
 
+都在 `windgen/` 下：
+
 | 文件 | 内容 |
 |---|---|
-| `b1/generate.py` | **从这里开始**：生成并写 csv |
-| `b1/blocks.py` | 逐月生成：第 1–3 步和第 5 步、往前画、接着画、保险检查 |
-| `b1/skeleton.py` | 第 4 步：风和太阳的对半分、边界系数、全低日；幅度 A_r |
-| `b1/b15core.py`、`b1/b15_train.py` | TopM、TopJ |
-| `b1/b15_state.py`、`b1/b10_*.py`、`b1/b9_state.py` | 状态层 |
-| `b1/b20_lib.py`、`b1/b20_w.py` | W3–W5 的输入和训练 |
-| `b1/b19_dr.py`、`b1/b21_ar.py` | 平滑曲线、AR-A、AR-D |
-| `b1/b6core.py`、`b1/b6_m.py`、`b1/b9_low.py` | 日变化 M、对半分网络的输入 |
-| `b1/b13_train.py`、`b1/b13_data.py`、`b1/b12_sites.py` | 起点网络、其他站点的数据 |
-| `b1/` 里的其他文件 | 公用部件：数据、分格、网络结构 |
-| `b1/multisite-power/` | 站点清单、NASA POWER 下载脚本 |
-
-文件名里的数字是开发轮次，存好的权重会引用这些名字。
+| `generate.py` | **从这里开始**：生成并写 csv |
+| `blocks.py` | 逐月生成：第 1–3 步和第 5 步、往前画、接着画、保险检查 |
+| `splits.py` | 第 4 步：风和太阳的对半分、边界系数、全低日；幅度 A_r |
+| `month.py` | TopM、TopJ |
+| `state.py` | 状态层，含训练 |
+| `inputs.py` | 对半分网络的输入和网络结构；日变化 M |
+| `hourly.py` | 平滑曲线和扩散网络 |
+| `tokens.py`、`segments.py`、`data.py` | 公用部件：分格和 token 网络、时间段、数据 |
+| `train_month.py`、`train_start.py`、`train_wind.py`、`train_hourly.py` | 训练，公用部分在 `training.py` |
+| `sites.py` | `sites/sites.csv` 里的 52 个其他站点：下载和处理 |
 
 ### 7.3 重新训练
 
-训练脚本发现已有结果会直接跳过，所以**先把对应的 `.pt`、`.pkl` 和 `.json` 移走**。
+训练脚本会**直接覆盖 `weights/` 里的文件**，请先备份。设 `WINDGEN_QUICK=1` 时只跑几步，结果写到 `weights/quick/`，可以用来快速检查安装。
 
-| 步骤 | 命令 | 需要 |
-|---|---|---|
-| 1. 下载站点 | `cd b1/multisite-power && python download_power.py candidate-sites.csv power_data` | 网络；约 213 MB |
-| 2. 处理站点 | `python -m b1.b13_data 名称...`，再 `python -m b1.b15_train data Kasso 名称...`（名称见 `b1/b12_sites.py` 的 `GROUPS['ALL']`） | 步骤 1 |
-| 3. TopM、TopJ | `python -m b1.b15_train top M A 0`、`python -m b1.b15_train top J A 0` | 步骤 2 |
-| 4. 状态层 | `python -m b1.b15_train nb 0` | – |
-| 5. 起点网络 | `python -m b1.b13_train low`、`python -m b1.b13_train df` | – |
-| 6. W3–W5 | `python -m b1.b20_w` | 步骤 5 的 low |
-| 7. 残差扩散 | `python -m b1.b19_dr` | 步骤 5 的 df |
-| 8. AR-A、AR-D | `python -m b1.b21_ar` | 步骤 5、7 |
+| 步骤 | 命令 | 需要 | 写出 |
+|---|---|---|---|
+| 1. 下载站点 | `python -m windgen.sites download` | 网络；约 160 MB | `sites/power/` |
+| 2. 处理站点 | `python -m windgen.sites prepare` | 步骤 1 | `sites/daily/` |
+| 3. TopM、TopJ | `python -m windgen.train_month M`，再 `python -m windgen.train_month J` | 步骤 2 | `topm.pt`、`topj.pt` |
+| 4. 状态层 | `python -m windgen.state` | – | `state.pt` |
+| 5. 起点网络 | `python -m windgen.train_start splits`、`python -m windgen.train_start hourly` | – | `solar.pt`、`start/` |
+| 6. W3–W5 | `python -m windgen.train_wind` | 步骤 5 的 splits | `wind.pt` |
+| 7. 残差扩散 | `python -m windgen.train_hourly residual` | 步骤 5 的 hourly | `start/residual.pt` |
+| 8. AR-A，再 AR-D | `python -m windgen.train_hourly amplitude`、`python -m windgen.train_hourly final` | 步骤 5、7 | `amplitude.pt`、`hourly.pt` |
 
 - **只重训 W3–W5 和最后一步：** 步骤 6 和 8 就够，单卡几分钟到十几分钟。
-- **不能从本仓库重建的：** `b4prep.pkl.gz`（由未收录的原始数组算出）、日变化 M 和边界系数，这三项直接提供成品。
+- **不能从本仓库重建的：** `data.pkl.gz`（由未收录的原始数组算出）、日变化 M 和边界系数，这三项直接提供成品。
 - **评估脚本** 没有收录，只有结果。

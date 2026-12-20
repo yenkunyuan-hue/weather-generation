@@ -8,7 +8,7 @@
 #SBATCH --time=02:00:00
 #SBATCH --output=logs/%x_%j.out
 # One job = one GPU = one `python -m <module> <args>`, run from the repository root:
-#   mkdir -p logs && CONTAINER=/path/to/image.sif sbatch slurm/job.sbatch b1.generate --years 2024 --n 4
+#   mkdir -p logs && CONTAINER=/path/to/image.sif sbatch slurm/job.sbatch windgen.generate --years 2024 --n 4
 # Add your cluster's partition / account options on the command line. Without CONTAINER the python of the environment is used.
 set -euo pipefail
 [ $# -ge 1 ] || { echo "usage: sbatch slurm/job.sbatch <python module> [args...]"; exit 2; }
